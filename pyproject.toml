@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "slide-builder"
+version = "0.1.0"
+description = "Generate a PowerPoint hierarchy slide and a PNG preview from an Excel workbook."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "openpyxl>=3.0",
+    # render_png() uses ImageDraw.textbbox, added in Pillow 8.0. Declared directly so the
+    # PNG export doesn't depend on python-pptx happening to pull Pillow in.
+    "pillow>=8.0",
+    "python-pptx>=0.6.21",
+    "pyyaml>=5.1",
+]
+
+[tool.setuptools]
+# src/main.py is run as a script; install editable so its ROOT_DIR stays the checkout.
+package-dir = { "" = "src" }
+py-modules = ["main"]
