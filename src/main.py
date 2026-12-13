@@ -5,7 +5,9 @@ Drawing strategy: all connectors are drawn first, then all circles, so that
 connectors always appear behind circles regardless of layout mode.
 """
 
+import argparse
 import math
+import sys
 import yaml
 import openpyxl
 from PIL import Image, ImageDraw, ImageFont
@@ -18,10 +20,12 @@ from pathlib import Path
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+DEFAULT_CONFIG = ROOT_DIR / "config" / "config.yaml"
 
 
-def load_config():
-    config_path = ROOT_DIR / "config" / "config.yaml"
+def load_config(config_path=DEFAULT_CONFIG):
+    """Load the YAML config. Relative paths inside it are resolved against
+    ROOT_DIR wherever they are used, so they mean the same from any directory."""
     with open(config_path, "r") as f:
         return yaml.safe_load(f)
 
@@ -697,8 +701,49 @@ def render_png(config, all_connectors, all_circles, all_harvey_balls):
     return output_path
 
 
-def main():
-    config = load_config()
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Build a PowerPoint hierarchy slide (and a PNG preview) "
+                    "from an Excel workbook.")
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG,
+                        help="YAML config (default: config/config.yaml in the repo)")
+    parser.add_argument("--input", type=Path,
+                        help="Excel workbook to read (overrides input_file)")
+    parser.add_argument("--output", type=Path,
+                        help=".pptx file to write (overrides output_file)")
+    parser.add_argument("--png", type=Path,
+                        help="PNG preview to write (overrides screenshot.output_file; "
+                             "still only written when screenshot.enabled is true)")
+    args = parser.parse_args(argv)
+
+    # Command-line paths are relative to where the user is, so make them absolute
+    # here; ROOT_DIR / an absolute path is that path, so the rest of the code is unchanged.
+    for name in ("config", "input", "output", "png"):
+        value = getattr(args, name)
+        if value is not None:
+            setattr(args, name, value.expanduser().resolve())
+
+    if not args.config.is_file():
+        parser.error(f"config file not found: {args.config}")
+    if args.input is not None and not args.input.is_file():
+        parser.error(f"input file not found: {args.input}")
+    return args, parser
+
+
+def main(argv=None):
+    args, parser = parse_args(argv)
+    config = load_config(args.config)
+    if args.input is not None:
+        config["input_file"] = str(args.input)
+    if args.output is not None:
+        config["output_file"] = str(args.output)
+    if args.png is not None:
+        config.setdefault("screenshot", {})["output_file"] = str(args.png)
+
+    input_path = ROOT_DIR / config["input_file"]
+    if not input_path.is_file():
+        parser.error(f"input file not found: {input_path} (from input_file in {args.config})")
+
     l1_to_agents, agent_to_tools, component_progress = read_all_data(config)
 
     print("L1 -> Agents:")
@@ -723,4 +768,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])
