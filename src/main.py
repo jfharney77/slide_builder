@@ -12,6 +12,7 @@ from PIL import Image, ImageDraw, ImageFont
 from pptx import Presentation
 from pptx.util import Inches, Pt, Emu
 from pptx.dml.color import RGBColor
+from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import PP_ALIGN
 from pathlib import Path
 
@@ -145,37 +146,72 @@ def draw_circle(slide, center_x, center_y, size_emu, fill_color, font_size,
         p_label.font.color.rgb = label_font_color or font_color
 
 
-HARVEY_BALL_CHARS = {
-    0: "\u25CB",  # ○ empty
-    1: "\u25D4",  # ◔ quarter
-    2: "\u25D1",  # ◑ half
-    3: "\u25D5",  # ◕ three-quarter
-    4: "\u25CF",  # ● full
-}
+# Pie angles for each progress step, in degrees clockwise from 3 o'clock (the
+# convention of both PowerPoint's pie shape and Pillow's pieslice). A Harvey ball
+# fills clockwise from 12 o'clock, which is 270 degrees.
+HARVEY_START_DEG = 270
+HARVEY_STEPS = 4  # progress 0..4: empty, quarter, half, three-quarter, full
+
+# PowerPoint stores pie angles in 60000ths of a degree; python-pptx exposes an
+# adjustment value of 100000 as 1.0, so one degree is 0.6.
+_PPTX_DEG = 60000 / 100000
+
+
+def _harvey_progress(progress):
+    """Clamp a Components progress value to 0..4; anything else is drawn empty."""
+    return progress if isinstance(progress, int) and 0 <= progress <= HARVEY_STEPS else 0
+
+
+def _harvey_end_deg(progress):
+    """End angle of the filled pie for progress 1..3."""
+    return (HARVEY_START_DEG + 360 * progress // HARVEY_STEPS) % 360
+
+
+def _add_harvey_layer(shapes, shape_type, left, top, size):
+    """Add one layer of a Harvey ball. The default theme gives every autoshape a
+    drop shadow; on three stacked layers that reads as a smudge, so turn it off."""
+    shape = shapes.add_shape(shape_type, left, top, size, size)
+    shape.shadow.inherit = False
+    return shape
 
 
 def draw_harvey_ball(slide, center_x, center_y, size_emu, progress,
                      outline_color, outline_weight, fill_color, bg_color):
-    """Draw a Harvey ball at (center_x, center_y) using a Unicode character.
+    """Draw a Harvey ball at (center_x, center_y) as a group of native shapes.
 
     progress: 0=empty, 1=quarter, 2=half, 3=three-quarter, 4=full.
+    Layers, bottom to top: background circle, filled part, outline circle.
+    The outline sits on top so the filled part never covers it.
     """
-    # Use a text box with the Unicode Harvey ball character
-    # Make the box slightly larger than the desired size for text fitting
-    box_size = int(size_emu * 2.0)
-    left = center_x - box_size // 2
-    top = center_y - box_size // 2
+    progress = _harvey_progress(progress)
+    left = center_x - size_emu // 2
+    top = center_y - size_emu // 2
+    group = slide.shapes.add_group_shape()
+    shapes = group.shapes
 
-    tb = slide.shapes.add_textbox(left, top, box_size, box_size)
-    tf = tb.text_frame
-    tf.word_wrap = False
+    bg = _add_harvey_layer(shapes, MSO_SHAPE.OVAL, left, top, size_emu)
+    bg.fill.solid()
+    bg.fill.fore_color.rgb = bg_color
+    bg.line.fill.background()
 
-    p = tf.paragraphs[0]
-    p.text = HARVEY_BALL_CHARS.get(progress, HARVEY_BALL_CHARS[0])
-    p.alignment = PP_ALIGN.CENTER
-    # Scale font to match desired harvey ball size
-    p.font.size = int(size_emu * 0.85)
-    p.font.color.rgb = fill_color
+    if progress == HARVEY_STEPS:
+        filled = _add_harvey_layer(shapes, MSO_SHAPE.OVAL, left, top, size_emu)
+    elif progress > 0:
+        filled = _add_harvey_layer(shapes, MSO_SHAPE.PIE, left, top, size_emu)
+        filled.adjustments[0] = HARVEY_START_DEG * _PPTX_DEG
+        filled.adjustments[1] = _harvey_end_deg(progress) * _PPTX_DEG
+    else:
+        filled = None
+    if filled is not None:
+        filled.fill.solid()
+        filled.fill.fore_color.rgb = fill_color
+        filled.line.fill.background()
+
+    outline = _add_harvey_layer(shapes, MSO_SHAPE.OVAL, left, top, size_emu)
+    outline.fill.background()
+    outline.line.color.rgb = outline_color
+    outline.line.width = outline_weight
+    return group
 
 
 def _make_circle_style(cfg):
@@ -637,26 +673,23 @@ def render_png(config, all_connectors, all_circles, all_harvey_balls):
             draw.text((cx_px - lw // 2, cy_px + r_px + 2), text,
                       fill=font_color, font=label_font)
 
-    # Draw Harvey balls
+    # Draw Harvey balls: background, filled part, then outline on top
     for cx, cy, size, progress, oc, ow, fc, bg in all_harvey_balls:
-        hb_char = HARVEY_BALL_CHARS.get(progress, HARVEY_BALL_CHARS[0])
+        progress = _harvey_progress(progress)
+        r_px = _emu_to_px(size // 2, dpi)
         cx_px = _emu_to_px(cx, dpi)
         cy_px = _emu_to_px(cy, dpi)
-        hb_font_size = max(6, _emu_to_px(int(size * 0.85), dpi))
+        box = [(cx_px - r_px, cy_px - r_px), (cx_px + r_px, cy_px + r_px)]
 
-        try:
-            hb_font = ImageFont.truetype("arial.ttf", hb_font_size)
-        except (OSError, IOError):
-            try:
-                hb_font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", hb_font_size)
-            except (OSError, IOError):
-                hb_font = ImageFont.load_default()
-
-        bbox = draw.textbbox((0, 0), hb_char, font=hb_font)
-        tw = bbox[2] - bbox[0]
-        th = bbox[3] - bbox[1]
-        draw.text((cx_px - tw // 2, cy_px - th // 2), hb_char,
-                  fill=_rgb_to_tuple(fc), font=hb_font)
+        draw.ellipse(box, fill=_rgb_to_tuple(bg))
+        if progress == HARVEY_STEPS:
+            draw.ellipse(box, fill=_rgb_to_tuple(fc))
+        elif progress > 0:
+            # Pillow wants end > start, so unwrap past 360 instead of using % 360
+            end = HARVEY_START_DEG + 360 * progress // HARVEY_STEPS
+            draw.pieslice(box, HARVEY_START_DEG, end, fill=_rgb_to_tuple(fc))
+        draw.ellipse(box, outline=_rgb_to_tuple(oc),
+                     width=max(1, _emu_to_px(ow, dpi)))
 
     output_path = ROOT_DIR / screenshot_cfg["output_file"]
     output_path.parent.mkdir(parents=True, exist_ok=True)

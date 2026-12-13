@@ -17,7 +17,14 @@ dependencies = [
     "pyyaml>=5.1",
 ]
 
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
 [tool.setuptools]
 # src/main.py is run as a script; install editable so its ROOT_DIR stays the checkout.
 package-dir = { "" = "src" }
 py-modules = ["main"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
