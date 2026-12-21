@@ -8,8 +8,11 @@ connectors always appear behind circles regardless of layout mode.
 import argparse
 import math
 import sys
+import zipfile
+from typing import NamedTuple
 import yaml
 import openpyxl
+from openpyxl.utils.exceptions import InvalidFileException
 from PIL import Image, ImageDraw, ImageFont
 from pptx import Presentation
 from pptx.util import Inches, Pt, Emu
@@ -17,6 +20,9 @@ from pptx.dml.color import RGBColor
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import PP_ALIGN
 from pathlib import Path
+
+import validate
+from validate import SLIDE_WIDTH, SLIDE_HEIGHT, WorkbookError
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -38,66 +44,75 @@ def hex_to_rgb(hex_str):
     )
 
 
-def read_sheet_mapping(wb, sheet_name, header_row, parent_col, child_col):
-    """Read a sheet and return an ordered dict of parent -> [children]."""
-    ws = wb[sheet_name]
-    mapping = {}
-    for row in range(header_row + 1, ws.max_row + 1):
-        parent = ws[f"{parent_col}{row}"].value
-        child = ws[f"{child_col}{row}"].value
-        if parent and child:
-            mapping.setdefault(parent, []).append(child)
-    return mapping
-
-
-def read_components(wb, config):
+def read_components(wb, config, warnings=None):
     """Read the Components sheet and return a dict of (type, name) -> progress.
 
-    Type values are normalised: 'L1', 'Agent', 'Tool' (stripped/title-cased).
+    Type and name are trimmed; type must be 'L1', 'Agent' or 'Tool'. Progress
+    that isn't a whole number from 0 to 4 is kept as 0 (an empty ball) with a
+    warning instead of stopping the run.
     """
     comp_cfg = config["sheets"]["Components"]
-    ws = wb["Components"]
-    header_row = comp_cfg["header_row"]
-    type_col = comp_cfg["type_column"]
-    name_col = comp_cfg["name_column"]
-    prog_col = comp_cfg["progress_column"]
-
-    progress = {}
-    for row in range(header_row + 1, ws.max_row + 1):
-        ctype = ws[f"{type_col}{row}"].value
-        cname = ws[f"{name_col}{row}"].value
-        cprog = ws[f"{prog_col}{row}"].value
-        if ctype and cname and cprog is not None:
-            progress[(ctype.strip(), cname.strip())] = int(cprog)
+    progress, _ = validate.read_component_rows(
+        wb["Components"], comp_cfg["header_row"], comp_cfg["type_column"],
+        comp_cfg["name_column"], comp_cfg["progress_column"],
+        warnings if warnings is not None else [])
     return progress
 
 
-def read_all_data(config):
-    """Read L12A, A2T, and Components sheets."""
-    wb = openpyxl.load_workbook(ROOT_DIR / config["input_file"], data_only=True)
+def _open_workbook(path, config):
+    """Open the workbook, or raise WorkbookError naming what is wrong with it."""
+    try:
+        wb = openpyxl.load_workbook(path, data_only=True)
+    except (InvalidFileException, zipfile.BadZipFile, KeyError, OSError) as exc:
+        raise WorkbookError(f"can't read {path} as an Excel workbook ({exc})") from exc
+    needed = ["L12A", "A2T"] + (["Components"] if "Components" in config["sheets"] else [])
+    missing = [name for name in needed if name not in wb.sheetnames]
+    if missing:
+        wb.close()
+        names = ", ".join(missing)
+        sheet = "sheet" if len(missing) == 1 else "sheets"
+        raise WorkbookError(f"{path} has no {names} {sheet} (it has: "
+                            f"{', '.join(wb.sheetnames)})")
+    return wb
+
+
+def read_all_data(config, warnings=None):
+    """Read L12A, A2T, and Components sheets.
+
+    Raises WorkbookError when there is nothing to draw; appends anything smaller
+    to warnings.
+    """
+    if warnings is None:
+        warnings = []
+    path = ROOT_DIR / config["input_file"]
+    wb = _open_workbook(path, config)
 
     l12a_cfg = config["sheets"]["L12A"]
-    l1_to_agents = read_sheet_mapping(
-        wb, "L12A", l12a_cfg["header_row"],
-        l12a_cfg["l1_column"], l12a_cfg["agents_column"],
-    )
+    l1_to_agents, _ = validate.read_pairs(
+        wb["L12A"], "L12A", l12a_cfg["header_row"],
+        l12a_cfg["l1_column"], l12a_cfg["agents_column"], warnings, "L1", "agent")
 
     a2t_cfg = config["sheets"]["A2T"]
-    agent_to_tools = read_sheet_mapping(
-        wb, "A2T", a2t_cfg["header_row"],
-        a2t_cfg["agents_column"], a2t_cfg["tools_column"],
-    )
+    agent_to_tools, agent_rows = validate.read_pairs(
+        wb["A2T"], "A2T", a2t_cfg["header_row"],
+        a2t_cfg["agents_column"], a2t_cfg["tools_column"], warnings, "agent", "tool")
 
-    component_progress = read_components(wb, config)
+    if "Components" in config["sheets"]:
+        component_progress = read_components(wb, config, warnings)
+    else:
+        component_progress = {}
 
     wb.close()
 
+    if not l1_to_agents:
+        raise WorkbookError(f"L12A in {path} has no rows with both an L1 and an agent "
+                            f"below header row {l12a_cfg['header_row']}, so there is "
+                            f"nothing to draw")
+
     # Only keep agents in A2T that also appear in L12A
     known_agents = {a for agents in l1_to_agents.values() for a in agents}
-    agent_to_tools = {
-        agent: tools for agent, tools in agent_to_tools.items()
-        if agent in known_agents
-    }
+    agent_to_tools = validate.warn_unknown_agents(
+        agent_to_tools, agent_rows, known_agents, warnings)
 
     return l1_to_agents, agent_to_tools, component_progress
 
@@ -218,9 +233,11 @@ def draw_harvey_ball(slide, center_x, center_y, size_emu, progress,
     return group
 
 
-def _make_circle_style(cfg):
-    """Build a style dict from a circle config section."""
+def _make_circle_style(cfg, kind=None):
+    """Build a style dict from a circle config section. kind ('L1', 'Agent',
+    'Tool') names the circle type in warnings."""
     style = {
+        "kind": kind,
         "size": Inches(cfg["size_inches"]),
         "fill_color": hex_to_rgb(cfg["fill_color"]),
         "font_size": Pt(cfg["font_size"]),
@@ -379,7 +396,7 @@ def _calc_l1_agents_bottom(l1_to_agents, l1_size, agent_size, top_margin=None):
     """Calculate L1 and agent positions for bottom layout.
     Returns l1_centers, agent_centers, agent_parent_list.
     """
-    slide_width = Inches(10.0)
+    slide_width = SLIDE_WIDTH
     margin = top_margin if top_margin is not None else Inches(0.5)
 
     # L1 row
@@ -469,28 +486,37 @@ def _draw_all_harvey_balls(slide, harvey_balls):
         draw_harvey_ball(slide, cx, cy, size, progress, oc, ow, fc, bg)
 
 
-def build_slide(config, l1_to_agents, agent_to_tools, component_progress):
-    """Create a PowerPoint with circles for L1, agents, and tools.
+class Layout(NamedTuple):
+    """Everything layout_slide placed, ready to check and draw.
+    harvey_owners[i] is the circle ("Agent A1") harvey_balls[i] belongs to."""
+    connectors: list
+    circles: list
+    harvey_balls: list
+    harvey_owners: list
 
-    All connectors are drawn first, then all circles, ensuring connectors
-    are always behind circles.
+
+def layout_slide(config, l1_to_agents, agent_to_tools, component_progress,
+                 warnings=None):
+    """Work out where every connector, circle and Harvey ball goes. Writes no file.
+
+    Components names with no circle on the slide are appended to warnings.
     """
     l12a_cfg = config["sheets"]["L12A"]
     l12a_conn = l12a_cfg["connector"]
-    l1_style = _make_circle_style(l12a_cfg["l1_circle"])
-    agent_style = _make_circle_style(l12a_cfg["agent_circle"])
+    l1_style = _make_circle_style(l12a_cfg["l1_circle"], "L1")
+    agent_style = _make_circle_style(l12a_cfg["agent_circle"], "Agent")
     l12a_draw_conn = l12a_conn.get("enabled", True)
     l12a_conn_color = hex_to_rgb(l12a_conn["color"])
     l12a_conn_weight = Pt(l12a_conn["weight_pt"])
 
     a2t_cfg = config["sheets"]["A2T"]
     a2t_conn = a2t_cfg["connector"]
-    tool_style = _make_circle_style(a2t_cfg["tool_circle"])
+    tool_style = _make_circle_style(a2t_cfg["tool_circle"], "Tool")
     a2t_draw_conn = a2t_conn.get("enabled", True)
     a2t_conn_color = hex_to_rgb(a2t_conn["color"])
     a2t_conn_weight = Pt(a2t_conn["weight_pt"])
 
-    slide_width = Inches(10.0)
+    slide_width = SLIDE_WIDTH
 
     # Auto-spacing config
     auto_cfg = config.get("auto_spacing", {})
@@ -549,6 +575,8 @@ def build_slide(config, l1_to_agents, agent_to_tools, component_progress):
     # ---- Phase 4: Collect Harvey balls ----
 
     all_harvey_balls = []
+    harvey_owners = []
+    missing_components = {}
     comp_cfg = config["sheets"].get("Components", {})
     hb_cfg = comp_cfg.get("harvey_ball", {})
 
@@ -573,26 +601,51 @@ def build_slide(config, l1_to_agents, agent_to_tools, component_progress):
                 continue
             centers, circle_size = type_map[ctype]
             if cname not in centers:
+                missing_components.setdefault(ctype, []).append(cname)
                 continue
             cx, cy = centers[cname]
             hx, hy = _calc_harvey_position(cx, cy, circle_size, hb_size,
                                            hb_offset, hb_position)
             all_harvey_balls.append(
                 (hx, hy, hb_size, progress, hb_outline, hb_weight, hb_fill, hb_bg))
+            harvey_owners.append(f"{ctype} {cname}")
 
-    # ---- Phase 5: Draw — connectors first, then circles, then Harvey balls ----
+    if warnings is not None:
+        validate.warn_components_off_slide(missing_components, warnings)
 
+    return Layout(all_connectors, all_circles, all_harvey_balls, harvey_owners)
+
+
+def check_layout(layout):
+    """Warnings for anything in the layout that crosses a slide edge."""
+    return validate.check_off_slide(layout.circles, layout.harvey_balls,
+                                    layout.harvey_owners, SLIDE_WIDTH, SLIDE_HEIGHT)
+
+
+def save_slide(config, layout):
+    """Draw the layout onto a slide and save it to config["output_file"].
+    Connectors first, then circles, then Harvey balls, so connectors are behind."""
     prs = Presentation()
+    prs.slide_width = SLIDE_WIDTH
+    prs.slide_height = SLIDE_HEIGHT
     slide = prs.slides.add_slide(prs.slide_layouts[6])
 
-    _draw_all_connectors(slide, all_connectors)
-    _draw_all_circles(slide, all_circles)
-    _draw_all_harvey_balls(slide, all_harvey_balls)
+    _draw_all_connectors(slide, layout.connectors)
+    _draw_all_circles(slide, layout.circles)
+    _draw_all_harvey_balls(slide, layout.harvey_balls)
 
     output_path = ROOT_DIR / config["output_file"]
     output_path.parent.mkdir(parents=True, exist_ok=True)
     prs.save(str(output_path))
-    return output_path, all_connectors, all_circles, all_harvey_balls
+    return output_path
+
+
+def build_slide(config, l1_to_agents, agent_to_tools, component_progress):
+    """Lay out and save the slide in one step (no checks).
+    Returns the output path and the connectors, circles and Harvey balls drawn."""
+    layout = layout_slide(config, l1_to_agents, agent_to_tools, component_progress)
+    output_path = save_slide(config, layout)
+    return output_path, layout.connectors, layout.circles, layout.harvey_balls
 
 
 def _emu_to_px(emu, dpi):
@@ -613,9 +666,8 @@ def render_png(config, all_connectors, all_circles, all_harvey_balls):
 
     dpi = screenshot_cfg.get("dpi", 150)
 
-    # Standard slide dimensions: 10" x 7.5"
-    width_px = int(10 * dpi)
-    height_px = int(7.5 * dpi)
+    width_px = _emu_to_px(SLIDE_WIDTH, dpi)
+    height_px = _emu_to_px(SLIDE_HEIGHT, dpi)
 
     img = Image.new("RGB", (width_px, height_px), "white")
     draw = ImageDraw.Draw(img)
@@ -714,6 +766,9 @@ def parse_args(argv=None):
     parser.add_argument("--png", type=Path,
                         help="PNG preview to write (overrides screenshot.output_file; "
                              "still only written when screenshot.enabled is true)")
+    parser.add_argument("--strict", action="store_true",
+                        help="treat warnings as errors: print them, write nothing, "
+                             "exit with code 1")
     args = parser.parse_args(argv)
 
     # Command-line paths are relative to where the user is, so make them absolute
@@ -744,7 +799,12 @@ def main(argv=None):
     if not input_path.is_file():
         parser.error(f"input file not found: {input_path} (from input_file in {args.config})")
 
-    l1_to_agents, agent_to_tools, component_progress = read_all_data(config)
+    warnings = []
+    try:
+        l1_to_agents, agent_to_tools, component_progress = read_all_data(config, warnings)
+    except WorkbookError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
     print("L1 -> Agents:")
     for l1, agents in l1_to_agents.items():
@@ -758,14 +818,27 @@ def main(argv=None):
     for (ctype, cname), prog in component_progress.items():
         print(f"  {ctype}/{cname}: {prog}")
 
-    output, all_connectors, all_circles, all_harvey_balls = build_slide(
-        config, l1_to_agents, agent_to_tools, component_progress)
+    layout = layout_slide(config, l1_to_agents, agent_to_tools, component_progress,
+                          warnings)
+    warnings += check_layout(layout)
+
+    for message in warnings:
+        print(f"warning: {message}", file=sys.stderr)
+    if warnings:
+        count = len(warnings)
+        print(f"{count} warning{'s' if count != 1 else ''}", file=sys.stderr)
+        if args.strict:
+            print("error: --strict is set, so nothing was written", file=sys.stderr)
+            return 1
+
+    output = save_slide(config, layout)
     print(f"Saved to {output}")
 
-    png_path = render_png(config, all_connectors, all_circles, all_harvey_balls)
+    png_path = render_png(config, layout.connectors, layout.circles, layout.harvey_balls)
     if png_path:
         print(f"Screenshot saved to {png_path}")
+    return 0
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    sys.exit(main(sys.argv[1:]))

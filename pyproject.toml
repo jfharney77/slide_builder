@@ -23,7 +23,7 @@ test = ["pytest>=7"]
 [tool.setuptools]
 # src/main.py is run as a script; install editable so its ROOT_DIR stays the checkout.
 package-dir = { "" = "src" }
-py-modules = ["main"]
+py-modules = ["main", "validate"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
