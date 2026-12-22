@@ -2,7 +2,8 @@
 Generate a PowerPoint slide from hierarchy Excel data.
 
 Drawing strategy: all connectors are drawn first, then all circles, so that
-connectors always appear behind circles regardless of layout mode.
+connectors always appear behind circles regardless of layout mode. Once the
+circles exist, each connector is glued to its two, so it follows in PowerPoint.
 """
 
 import argparse
@@ -19,6 +20,7 @@ from pptx.util import Inches, Pt, Emu
 from pptx.dml.color import RGBColor
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import PP_ALIGN
+from pptx.oxml.xmlchemy import OxmlElement
 from pathlib import Path
 
 import validate
@@ -122,16 +124,35 @@ def read_all_data(config, warnings=None):
 # ---------------------------------------------------------------------------
 
 def draw_line(slide, x1, y1, x2, y2, color, weight):
-    """Add a straight connector line between two points."""
+    """Add a straight connector line between two points and return it."""
     connector = slide.shapes.add_connector(1, x1, y1, x2, y2)
     connector.line.color.rgb = color
     connector.line.width = weight
+    return connector
+
+
+def glue_line(connector, begin_shape, begin_site, end_shape, end_site):
+    """Attach a connector's ends to connection points on two circles, so it
+    follows when either is moved in PowerPoint.
+
+    python-pptx's begin_connect() only knows the four points of a rectangle and
+    would move the ends to the wrong place on an oval, so write the same two
+    elements directly. The ends must already be drawn at those points.
+    """
+    props = connector._element.nvCxnSpPr.cNvCxnSpPr
+    for tag, shape, site in (("a:stCxn", begin_shape, begin_site),
+                             ("a:endCxn", end_shape, end_site)):
+        cxn = OxmlElement(tag)
+        cxn.set("id", str(shape.shape_id))
+        cxn.set("idx", str(site))
+        props.append(cxn)
 
 
 def draw_circle(slide, center_x, center_y, size_emu, fill_color, font_size,
                 font_color, text, abbrev_chars=0, label_font_size=None,
                 label_font_color=None):
-    """Add a circle centred at (center_x, center_y) with optional label below."""
+    """Add a circle centred at (center_x, center_y) with optional label below.
+    Returns the circle."""
     half = size_emu // 2
     shape = slide.shapes.add_shape(
         9, center_x - half, center_y - half, size_emu, size_emu,
@@ -163,6 +184,7 @@ def draw_circle(slide, center_x, center_y, size_emu, fill_color, font_size,
         p_label.alignment = PP_ALIGN.CENTER
         p_label.font.size = label_font_size or font_size
         p_label.font.color.rgb = label_font_color or font_color
+    return shape
 
 
 # Pie angles for each progress step, in degrees clockwise from 3 o'clock (the
@@ -256,19 +278,29 @@ def _make_circle_style(cfg, kind=None):
 # ---------------------------------------------------------------------------
 
 def _draw_all_connectors(slide, connectors):
-    """Draw all connector lines. Each entry: (x1, y1, x2, y2, color, weight)."""
-    for x1, y1, x2, y2, color, weight in connectors:
-        draw_line(slide, x1, y1, x2, y2, color, weight)
+    """Draw every Connector as a line. Returns the lines in the same order."""
+    return [draw_line(slide, c.x1, c.y1, c.x2, c.y2, c.color, c.weight)
+            for c in connectors]
+
+
+def _glue_all_connectors(connectors, lines, shapes):
+    """Attach each drawn line to its two circles. shapes: (kind, name) -> circle."""
+    for c, line in zip(connectors, lines):
+        glue_line(line, shapes[c.begin], c.begin_site, shapes[c.end], c.end_site)
 
 
 def _draw_all_circles(slide, circles):
-    """Draw all circles. Each entry: (cx, cy, style, text)."""
+    """Draw all circles. Each entry: (cx, cy, style, text).
+    Returns (kind, name) -> circle shape."""
+    shapes = {}
     for cx, cy, style, text in circles:
-        draw_circle(slide, cx, cy, style["size"], style["fill_color"],
-                    style["font_size"], style["font_color"], text,
-                    abbrev_chars=style.get("abbrev_chars", 0),
-                    label_font_size=style.get("label_font_size"),
-                    label_font_color=style.get("label_font_color"))
+        shapes[(style["kind"], text)] = draw_circle(
+            slide, cx, cy, style["size"], style["fill_color"],
+            style["font_size"], style["font_color"], text,
+            abbrev_chars=style.get("abbrev_chars", 0),
+            label_font_size=style.get("label_font_size"),
+            label_font_color=style.get("label_font_color"))
+    return shapes
 
 
 # ---------------------------------------------------------------------------
@@ -434,18 +466,61 @@ def _calc_l1_agents_bottom(l1_to_agents, l1_size, agent_size, top_margin=None):
 # Connector collection helpers
 # ---------------------------------------------------------------------------
 
+class Connector(NamedTuple):
+    """A line between two circles. begin and end are (kind, name) of the circles;
+    the sites are the connection points on them that (x1, y1) and (x2, y2) sit on."""
+    x1: int
+    y1: int
+    x2: int
+    y2: int
+    color: RGBColor
+    weight: int
+    begin: tuple
+    begin_site: int
+    end: tuple
+    end_site: int
+
+
+# PowerPoint's oval has eight connection points, 45 degrees apart, numbered
+# anticlockwise from the top: 0 top, 1 top-left, 2 left, ... 7 top-right.
+OVAL_SITES = 8
+
+
+def _site_towards(from_center, to_center):
+    """The oval connection point nearest the direction from one centre to another."""
+    angle = math.atan2(to_center[1] - from_center[1], to_center[0] - from_center[0])
+    clockwise_from_right = math.floor(angle / (math.pi / 4) + 0.5)
+    return (6 - clockwise_from_right) % OVAL_SITES
+
+
+def _site_position(center, size, site):
+    """Where a connection point is on a circle of the given diameter."""
+    angle = (6 - site) * math.pi / 4  # clockwise from 3 o'clock, as y points down
+    r = size / 2
+    return (round(center[0] + r * math.cos(angle)),
+            round(center[1] + r * math.sin(angle)))
+
+
 def _collect_connectors(parent_centers, child_centers, parent_to_children,
-                        conn_color, conn_weight):
-    """Build a list of connector tuples from parent->child mappings."""
+                        parent_style, child_style, conn_color, conn_weight):
+    """Build a Connector for each parent->child pair, from the parent's connection
+    point nearest the child to the opposite point on the child."""
     connectors = []
     for parent_name, children in parent_to_children.items():
         if parent_name not in parent_centers:
             continue
-        px, py = parent_centers[parent_name]
+        parent = parent_centers[parent_name]
         for child_name in children:
             if child_name in child_centers:
-                cx, cy = child_centers[child_name]
-                connectors.append((px, py, cx, cy, conn_color, conn_weight))
+                child = child_centers[child_name]
+                begin_site = _site_towards(parent, child)
+                end_site = (begin_site + OVAL_SITES // 2) % OVAL_SITES
+                connectors.append(Connector(
+                    *_site_position(parent, parent_style["size"], begin_site),
+                    *_site_position(child, child_style["size"], end_site),
+                    conn_color, conn_weight,
+                    (parent_style["kind"], parent_name), begin_site,
+                    (child_style["kind"], child_name), end_site))
     return connectors
 
 
@@ -555,11 +630,11 @@ def layout_slide(config, l1_to_agents, agent_to_tools, component_progress,
     all_connectors = []
     if l12a_draw_conn:
         all_connectors += _collect_connectors(
-            l1_centers, agent_centers, l1_to_agents,
+            l1_centers, agent_centers, l1_to_agents, l1_style, agent_style,
             l12a_conn_color, l12a_conn_weight)
     if a2t_draw_conn:
         all_connectors += _collect_connectors(
-            agent_centers, tool_centers, agent_to_tools,
+            agent_centers, tool_centers, agent_to_tools, agent_style, tool_style,
             a2t_conn_color, a2t_conn_weight)
 
     # ---- Phase 3: Collect all circles ----
@@ -630,8 +705,9 @@ def save_slide(config, layout):
     prs.slide_height = SLIDE_HEIGHT
     slide = prs.slides.add_slide(prs.slide_layouts[6])
 
-    _draw_all_connectors(slide, layout.connectors)
-    _draw_all_circles(slide, layout.circles)
+    lines = _draw_all_connectors(slide, layout.connectors)
+    shapes = _draw_all_circles(slide, layout.circles)
+    _glue_all_connectors(layout.connectors, lines, shapes)
     _draw_all_harvey_balls(slide, layout.harvey_balls)
 
     output_path = ROOT_DIR / config["output_file"]
@@ -673,13 +749,11 @@ def render_png(config, all_connectors, all_circles, all_harvey_balls):
     draw = ImageDraw.Draw(img)
 
     # Draw connectors
-    for x1, y1, x2, y2, color, weight in all_connectors:
-        px1 = _emu_to_px(x1, dpi)
-        py1 = _emu_to_px(y1, dpi)
-        px2 = _emu_to_px(x2, dpi)
-        py2 = _emu_to_px(y2, dpi)
-        line_w = max(1, _emu_to_px(weight, dpi))
-        draw.line([(px1, py1), (px2, py2)], fill=_rgb_to_tuple(color), width=line_w)
+    for c in all_connectors:
+        ends = [(_emu_to_px(c.x1, dpi), _emu_to_px(c.y1, dpi)),
+                (_emu_to_px(c.x2, dpi), _emu_to_px(c.y2, dpi))]
+        draw.line(ends, fill=_rgb_to_tuple(c.color),
+                  width=max(1, _emu_to_px(c.weight, dpi)))
 
     # Draw circles
     for cx, cy, style, text in all_circles:

@@ -7,6 +7,9 @@ The workbook lists top-level groups (L1), the agents under each group, and the t
 On the slide each L1 is a large circle with its agents orbiting it, and each agent's tools orbit the
 agent. A small Harvey ball next to a circle shows how far along that component is.
 
+Lines are attached to the circles at both ends, so when you drag a circle in PowerPoint its lines
+follow. Its name label and Harvey ball are separate objects: select them too to move all three.
+
 ## Setup and running
 
 Python 3.9 or later. Dependencies are listed in `pyproject.toml`.
@@ -117,8 +120,8 @@ Colours are hex RGB without the `#`, for example `"2E75B6"`.
 .venv/bin/python -m pytest
 ```
 
-The tests cover the circle spacing maths, the Harvey ball shapes in the slide and the PNG, the
-command-line options, and the workbook and off-slide checks.
+The tests cover the circle spacing maths, the lines and what they're attached to, the Harvey ball
+shapes in the slide and the PNG, the command-line options, and the workbook and off-slide checks.
 
 ## Layout
 
