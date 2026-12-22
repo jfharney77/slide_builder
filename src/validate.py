@@ -208,17 +208,20 @@ def _describe(what, overflow):
 
 def label_box(cx, cy, style, text):
     """Estimated (left, top, right, bottom) of the label under an abbreviated
-    circle, or None when the circle has no label."""
+    circle, or None when the circle has no label. style["scale"] is set on detail
+    slides, where the text box is scaled with the circle."""
     abbrev = style.get("abbrev_chars", 0)
     if not (abbrev > 0 and len(text) > abbrev):
         return None
     font = style.get("label_font_size") or style["font_size"]
     text_width = int(len(text) * font * CHAR_WIDTH_PER_FONT)
     # The box wraps words, so a long name becomes several lines of the box's width.
-    line_width = LABEL_BOX_WIDTH - 2 * LABEL_SIDE_INSET
+    scale = style.get("scale", 1)
+    line_width = int((LABEL_BOX_WIDTH - 2 * LABEL_SIDE_INSET) * scale)
     lines = max(1, math.ceil(text_width / line_width))
     width = min(text_width, line_width)
-    top = cy + style["size"] // 2 + LABEL_GAP + LABEL_TOP_INSET
+    top = (cy + style["size"] // 2 + style.get("label_gap", LABEL_GAP)
+           + int(LABEL_TOP_INSET * scale))
     return (cx - width // 2, top, cx + width // 2,
             top + int(lines * font * LINE_HEIGHT_PER_FONT))
 

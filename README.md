@@ -1,20 +1,24 @@
 # slide_builder
 
-Turns an Excel workbook describing a hierarchy into a one-slide PowerPoint deck, plus a PNG preview
-of the same slide.
+Turns an Excel workbook describing a hierarchy into a PowerPoint deck: an overview slide, then a
+detail slide for each top-level group. It also writes a PNG preview of the overview.
 
 The workbook lists top-level groups (L1), the agents under each group, and the tools each agent uses.
-On the slide each L1 is a large circle with its agents orbiting it, and each agent's tools orbit the
+On the overview each L1 is a large circle with its agents orbiting it, and each agent's tools orbit the
 agent. A small Harvey ball next to a circle shows how far along that component is.
 
 Lines are attached to the circles at both ends, so when you drag a circle in PowerPoint its lines
 follow. Its name label and Harvey ball are separate objects: select them too to move all three.
 
+Each detail slide shows one L1 with its agents and their tools, scaled up to fill the slide and
+spaced so that no circle, label or Harvey ball covers another. An agent or tool that belongs to two
+groups is on both groups' slides. A very large group still fits, but its text gets small.
+
 ## Setup and running
 
 Python 3.9 or later. Dependencies are listed in `pyproject.toml`.
 
-Either run script sets everything up and builds the slide from the sample workbook:
+Either run script sets everything up and builds the deck from the sample workbook:
 
 ```bash
 scripts/run_with_python.sh   # makes .venv, pip-installs the project, runs it
@@ -68,8 +72,8 @@ printed to stderr, with the sheet and row to fix.
   `L1`, `Agent` or `Tool`, progress that isn't a whole number from 0 to 4 (drawn as an empty Harvey
   ball), and Components names that have no circle on the slide.
 - **Off-slide warnings** name each circle, label or Harvey ball that crosses an edge of the
-  10 x 7.5 inch slide and say by how much. More L1 groups or agents than fit usually push the last
-  group past the right edge.
+  10 x 7.5 inch overview slide and say by how much. More L1 groups or agents than fit usually push
+  the last group past the right edge. Detail slides are scaled to fit, so they never cross an edge.
 
 ```
 warning: Components row 27: progress '50%' for Agent B1 isn't a whole number from 0 to 4; drawn empty
@@ -99,7 +103,10 @@ config.
 - `auto_spacing`: when enabled, the configured orbit distances become minimums and are widened so
   no two circles overlap, with `padding_inches` between them.
 - `slide.top_margin_inches`: space above the first row of content.
-- `screenshot`: whether to write the PNG preview, where, and at what `dpi`.
+- `detail_slides`: `enabled` turns the slide per L1 group on or off, `max_scale` caps how far a small
+  group is enlarged, and `title_font_size` sets the title. A config without this section makes only
+  the overview.
+- `screenshot`: whether to write the PNG preview of the overview, where, and at what `dpi`.
 - `input_file` and `output_file`: the default workbook and `.pptx`.
 - `sheets.L12A`: column layout; `agent_layout` (`surrounding` orbits agents around their L1,
   `bottom` puts them in a row); `center_distance_inches`; the look of L1 and agent circles
@@ -121,11 +128,12 @@ Colours are hex RGB without the `#`, for example `"2E75B6"`.
 ```
 
 The tests cover the circle spacing maths, the lines and what they're attached to, the Harvey ball
-shapes in the slide and the PNG, the command-line options, and the workbook and off-slide checks.
+shapes in the slide and the PNG, the command-line options, the workbook and off-slide checks, and the detail slides.
 
 ## Layout
 
 - `src/main.py`: reads the workbook, lays out and draws the slide, renders the PNG.
+- `src/detail.py`: places one L1 group on its detail slide.
 - `src/validate.py`: the workbook checks and the off-slide check.
 - `config/config.yaml`: layout and appearance settings.
 - `data/hierarchy_sample.xlsx`: sample workbook.

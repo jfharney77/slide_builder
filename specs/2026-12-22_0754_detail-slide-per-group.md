@@ -27,14 +27,19 @@ land on each other. It works as an overview but can't be read from across a room
 4. **Fills the slide.** The finished group is scaled as a whole (circles, fonts, distances, labels,
    Harvey balls) to fit the space under the title, up to `max_scale` times the config's sizes. A
    group too big for that space is scaled down, so a detail slide never runs off the edge.
-5. Config: a `detail_slides` section with `enabled`, `max_scale` (2.5) and `title_font_size` (24).
+5. **Clear lines.** Each orbit can start at the top, at the side, or straddling the top. All nine
+   combinations are tried. Of those at least 80% as large as the largest, the one whose lines run
+   behind the fewest other circles wins, then the fewest labels crossed, then the largest. The
+   overview's arrangement wins a tie. Some crossings can remain, for example with a tool that agents
+   on opposite sides share.
+6. Config: a `detail_slides` section with `enabled`, `max_scale` (2.5) and `title_font_size` (24).
    It is on in the shipped config. A config without the section still gives one slide.
-6. Lines on these slides are glued to their circles, like the overview's.
-7. The PNG preview still shows the overview only.
-8. Text inside a detail circle has no inner margin, so `Ref` stays on one line.
+7. Lines on these slides are glued to their circles, like the overview's.
+8. The PNG preview still shows the overview only.
+9. Text inside a detail circle has no inner margin, so `Ref` stays on one line.
 
 Detail slides always use the orbit arrangement, even when the config puts agents or tools in rows on
-the overview.
+the overview. The overview itself is unchanged.
 
 The placing code goes in `src/detail.py`, which works in plain positions and doesn't draw.
 

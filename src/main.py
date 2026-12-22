@@ -1,5 +1,6 @@
 """
-Generate a PowerPoint slide from hierarchy Excel data.
+Generate PowerPoint slides from hierarchy Excel data: an overview of every L1
+group, then a detail slide for each one (placed by detail.py).
 
 Drawing strategy: all connectors are drawn first, then all circles, so that
 connectors always appear behind circles regardless of layout mode. Once the
@@ -10,7 +11,7 @@ import argparse
 import math
 import sys
 import zipfile
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 import yaml
 import openpyxl
 from openpyxl.utils.exceptions import InvalidFileException
@@ -23,6 +24,7 @@ from pptx.enum.text import PP_ALIGN
 from pptx.oxml.xmlchemy import OxmlElement
 from pathlib import Path
 
+import detail
 import validate
 from validate import SLIDE_WIDTH, SLIDE_HEIGHT, WorkbookError
 
@@ -150,9 +152,13 @@ def glue_line(connector, begin_shape, begin_site, end_shape, end_site):
 
 def draw_circle(slide, center_x, center_y, size_emu, fill_color, font_size,
                 font_color, text, abbrev_chars=0, label_font_size=None,
-                label_font_color=None):
+                label_font_color=None, label_gap=validate.LABEL_GAP, scale=None):
     """Add a circle centred at (center_x, center_y) with optional label below.
-    Returns the circle."""
+
+    scale is set on detail slides: the label's text box is scaled with the circle,
+    and the text inside the circle gets the whole width, without PowerPoint's
+    0.1 inch margins. Returns the circle.
+    """
     half = size_emu // 2
     shape = slide.shapes.add_shape(
         9, center_x - half, center_y - half, size_emu, size_emu,
@@ -165,6 +171,8 @@ def draw_circle(slide, center_x, center_y, size_emu, fill_color, font_size,
 
     tf = shape.text_frame
     tf.word_wrap = True
+    if scale is not None:
+        tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
     p = tf.paragraphs[0]
     p.text = inside_text
     p.alignment = PP_ALIGN.CENTER
@@ -172,13 +180,18 @@ def draw_circle(slide, center_x, center_y, size_emu, fill_color, font_size,
     p.font.color.rgb = font_color
 
     if needs_label:
-        label_width = Inches(1.5)
-        label_height = Inches(0.3)
+        label_width = int(validate.LABEL_BOX_WIDTH * (scale or 1))
+        label_height = int(validate.LABEL_BOX_HEIGHT * (scale or 1))
         label_left = center_x - label_width // 2
-        label_top = center_y + half + Inches(0.02)
+        label_top = center_y + half + label_gap
         tb = slide.shapes.add_textbox(label_left, label_top, label_width, label_height)
         tf_label = tb.text_frame
         tf_label.word_wrap = True
+        if scale is not None:
+            tf_label.margin_left = tf_label.margin_right = int(
+                validate.LABEL_SIDE_INSET * scale)
+            tf_label.margin_top = tf_label.margin_bottom = int(
+                validate.LABEL_TOP_INSET * scale)
         p_label = tf_label.paragraphs[0]
         p_label.text = text
         p_label.alignment = PP_ALIGN.CENTER
@@ -273,6 +286,26 @@ def _make_circle_style(cfg, kind=None):
     return style
 
 
+def _circle_styles(config):
+    """The three circle styles, by kind."""
+    return {
+        "L1": _make_circle_style(config["sheets"]["L12A"]["l1_circle"], "L1"),
+        "Agent": _make_circle_style(config["sheets"]["L12A"]["agent_circle"], "Agent"),
+        "Tool": _make_circle_style(config["sheets"]["A2T"]["tool_circle"], "Tool"),
+    }
+
+
+def _scaled_style(style, scale):
+    """A detail slide's copy of a style. Fonts stop at 1 pt, PowerPoint's smallest."""
+    out = dict(style, scale=scale, size=int(style["size"] * scale))
+    for key in ("font_size", "label_font_size"):
+        if key in style:
+            out[key] = Emu(max(Pt(1), int(style[key] * scale)))
+    if "label_gap" in style:
+        out["label_gap"] = int(style["label_gap"] * scale)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Batch drawing helpers — work on collected positions
 # ---------------------------------------------------------------------------
@@ -299,7 +332,9 @@ def _draw_all_circles(slide, circles):
             style["font_size"], style["font_color"], text,
             abbrev_chars=style.get("abbrev_chars", 0),
             label_font_size=style.get("label_font_size"),
-            label_font_color=style.get("label_font_color"))
+            label_font_color=style.get("label_font_color"),
+            label_gap=style.get("label_gap", validate.LABEL_GAP),
+            scale=style.get("scale"))
     return shapes
 
 
@@ -563,11 +598,37 @@ def _draw_all_harvey_balls(slide, harvey_balls):
 
 class Layout(NamedTuple):
     """Everything layout_slide placed, ready to check and draw.
-    harvey_owners[i] is the circle ("Agent A1") harvey_balls[i] belongs to."""
+    harvey_owners[i] is the circle ("Agent A1") harvey_balls[i] belongs to.
+    Detail slides have a title; the overview has none."""
     connectors: list
     circles: list
     harvey_balls: list
     harvey_owners: list
+    title: Optional[str] = None
+
+
+class HarveySettings(NamedTuple):
+    size: int
+    offset: int
+    position: str
+    outline_color: RGBColor
+    outline_weight: int
+    fill_color: RGBColor
+    background_color: RGBColor
+
+
+def _harvey_settings(config):
+    """The harvey_ball section of the config, or None when balls are off."""
+    cfg = config["sheets"].get("Components", {}).get("harvey_ball", {})
+    if not cfg or not cfg.get("enabled", True):
+        return None
+    return HarveySettings(
+        Inches(cfg.get("size_inches", 0.15)), Inches(cfg.get("offset_inches", 0.08)),
+        cfg.get("position", "bottom-right"),
+        hex_to_rgb(cfg.get("outline_color", "000000")),
+        Pt(cfg.get("outline_weight_pt", 0.75)),
+        hex_to_rgb(cfg.get("fill_color", "2E75B6")),
+        hex_to_rgb(cfg.get("background_color", "FFFFFF")))
 
 
 def layout_slide(config, l1_to_agents, agent_to_tools, component_progress,
@@ -577,21 +638,9 @@ def layout_slide(config, l1_to_agents, agent_to_tools, component_progress,
     Components names with no circle on the slide are appended to warnings.
     """
     l12a_cfg = config["sheets"]["L12A"]
-    l12a_conn = l12a_cfg["connector"]
-    l1_style = _make_circle_style(l12a_cfg["l1_circle"], "L1")
-    agent_style = _make_circle_style(l12a_cfg["agent_circle"], "Agent")
-    l12a_draw_conn = l12a_conn.get("enabled", True)
-    l12a_conn_color = hex_to_rgb(l12a_conn["color"])
-    l12a_conn_weight = Pt(l12a_conn["weight_pt"])
-
     a2t_cfg = config["sheets"]["A2T"]
-    a2t_conn = a2t_cfg["connector"]
-    tool_style = _make_circle_style(a2t_cfg["tool_circle"], "Tool")
-    a2t_draw_conn = a2t_conn.get("enabled", True)
-    a2t_conn_color = hex_to_rgb(a2t_conn["color"])
-    a2t_conn_weight = Pt(a2t_conn["weight_pt"])
-
-    slide_width = SLIDE_WIDTH
+    styles = _circle_styles(config)
+    l1_style, agent_style, tool_style = styles["L1"], styles["Agent"], styles["Tool"]
 
     # Auto-spacing config
     auto_cfg = config.get("auto_spacing", {})
@@ -601,8 +650,6 @@ def layout_slide(config, l1_to_agents, agent_to_tools, component_progress,
     # Slide layout config
     slide_cfg = config.get("slide", {})
     top_margin = Inches(slide_cfg.get("top_margin_inches", 0.5))
-
-    # ---- Phase 1: Calculate all positions ----
 
     agent_layout = l12a_cfg.get("agent_layout", "bottom")
     if agent_layout == "surrounding":
@@ -623,72 +670,108 @@ def layout_slide(config, l1_to_agents, agent_to_tools, component_progress,
     else:
         tool_centers, _ = _calc_row_positions(
             agent_to_tools, row_y=top_margin,
-            child_size=tool_style["size"], slide_width=slide_width)
+            child_size=tool_style["size"], slide_width=SLIDE_WIDTH)
 
-    # ---- Phase 2: Collect all connectors ----
+    centers = {"L1": l1_centers, "Agent": agent_centers, "Tool": tool_centers}
+    if warnings is not None and _harvey_settings(config):
+        missing = {}
+        for ctype, cname in component_progress:
+            if ctype in centers and cname not in centers[ctype]:
+                missing.setdefault(ctype, []).append(cname)
+        validate.warn_components_off_slide(missing, warnings)
 
-    all_connectors = []
-    if l12a_draw_conn:
-        all_connectors += _collect_connectors(
-            l1_centers, agent_centers, l1_to_agents, l1_style, agent_style,
-            l12a_conn_color, l12a_conn_weight)
-    if a2t_draw_conn:
-        all_connectors += _collect_connectors(
-            agent_centers, tool_centers, agent_to_tools, agent_style, tool_style,
-            a2t_conn_color, a2t_conn_weight)
+    return _assemble(config, l1_to_agents, agent_to_tools, component_progress,
+                     centers, styles, _harvey_settings(config))
 
-    # ---- Phase 3: Collect all circles ----
 
-    all_circles = []
-    for name, (cx, cy) in l1_centers.items():
-        all_circles.append((cx, cy, l1_style, name))
-    for name, (cx, cy) in agent_centers.items():
-        all_circles.append((cx, cy, agent_style, name))
-    for name, (cx, cy) in tool_centers.items():
-        all_circles.append((cx, cy, tool_style, name))
+def _assemble(config, l1_to_agents, agent_to_tools, component_progress, centers,
+              styles, harvey, title=None):
+    """Turn circle centers (kind -> name -> (x, y)) into a Layout: the lines
+    between them, the circles, and a Harvey ball for each one with progress."""
+    connectors = []
+    for sheet, parent, child, pairs in (("L12A", "L1", "Agent", l1_to_agents),
+                                        ("A2T", "Agent", "Tool", agent_to_tools)):
+        conn_cfg = config["sheets"][sheet]["connector"]
+        if conn_cfg.get("enabled", True):
+            connectors += _collect_connectors(
+                centers[parent], centers[child], pairs, styles[parent], styles[child],
+                hex_to_rgb(conn_cfg["color"]), Pt(conn_cfg["weight_pt"]))
 
-    # ---- Phase 4: Collect Harvey balls ----
+    circles = [(cx, cy, styles[kind], name)
+               for kind in ("L1", "Agent", "Tool")
+               for name, (cx, cy) in centers[kind].items()]
 
-    all_harvey_balls = []
+    harvey_balls = []
     harvey_owners = []
-    missing_components = {}
-    comp_cfg = config["sheets"].get("Components", {})
-    hb_cfg = comp_cfg.get("harvey_ball", {})
-
-    if hb_cfg and hb_cfg.get("enabled", True) and component_progress:
-        hb_size = Inches(hb_cfg.get("size_inches", 0.15))
-        hb_offset = Inches(hb_cfg.get("offset_inches", 0.08))
-        hb_outline = hex_to_rgb(hb_cfg.get("outline_color", "000000"))
-        hb_weight = Pt(hb_cfg.get("outline_weight_pt", 0.75))
-        hb_fill = hex_to_rgb(hb_cfg.get("fill_color", "2E75B6"))
-        hb_bg = hex_to_rgb(hb_cfg.get("background_color", "FFFFFF"))
-        hb_position = hb_cfg.get("position", "bottom-right")
-
-        # Map component types to their center dicts and circle sizes
-        type_map = {
-            "L1":    (l1_centers, l1_style["size"]),
-            "Agent": (agent_centers, agent_style["size"]),
-            "Tool":  (tool_centers, tool_style["size"]),
-        }
-
+    if harvey:
         for (ctype, cname), progress in component_progress.items():
-            if ctype not in type_map:
+            if cname not in centers.get(ctype, {}):
                 continue
-            centers, circle_size = type_map[ctype]
-            if cname not in centers:
-                missing_components.setdefault(ctype, []).append(cname)
-                continue
-            cx, cy = centers[cname]
-            hx, hy = _calc_harvey_position(cx, cy, circle_size, hb_size,
-                                           hb_offset, hb_position)
-            all_harvey_balls.append(
-                (hx, hy, hb_size, progress, hb_outline, hb_weight, hb_fill, hb_bg))
+            hx, hy = _calc_harvey_position(*centers[ctype][cname], styles[ctype]["size"],
+                                           harvey.size, harvey.offset, harvey.position)
+            harvey_balls.append((hx, hy, harvey.size, progress, harvey.outline_color,
+                                 harvey.outline_weight, harvey.fill_color,
+                                 harvey.background_color))
             harvey_owners.append(f"{ctype} {cname}")
 
-    if warnings is not None:
-        validate.warn_components_off_slide(missing_components, warnings)
+    return Layout(connectors, circles, harvey_balls, harvey_owners, title)
 
-    return Layout(all_connectors, all_circles, all_harvey_balls, harvey_owners)
+
+# Where things go on a detail slide: a title across the top, the group below it.
+DETAIL_MARGIN = Inches(0.4)
+TITLE_TOP = Inches(0.3)
+TITLE_HEIGHT = Inches(0.6)
+DETAIL_AREA = (DETAIL_MARGIN, TITLE_TOP + TITLE_HEIGHT + Inches(0.1),
+               SLIDE_WIDTH - DETAIL_MARGIN, SLIDE_HEIGHT - DETAIL_MARGIN)
+
+
+def layout_detail_slides(config, l1_to_agents, agent_to_tools, component_progress):
+    """One Layout per L1 group, scaled to fill its slide, or [] when the config
+    has no detail_slides section or it is switched off."""
+    cfg = config.get("detail_slides") or {}
+    if not cfg.get("enabled", False):
+        return []
+    styles = _circle_styles(config)
+    harvey = _harvey_settings(config)
+    padding = Inches(config.get("auto_spacing", {}).get("padding_inches", 0.05))
+
+    def ball_for(kind, name):
+        if not harvey or (kind, name) not in component_progress:
+            return None
+        return (*_calc_harvey_position(0, 0, styles[kind]["size"], harvey.size,
+                                       harvey.offset, harvey.position), harvey.size)
+
+    if harvey:
+        # A ball at the bottom right can sit on a long label. There is room here to
+        # start the labels just below it.
+        for style in styles.values():
+            _, y = _calc_harvey_position(0, 0, style["size"], harvey.size,
+                                         harvey.offset, harvey.position)
+            below_ball = y + harvey.size // 2 - style["size"] // 2
+            style["label_gap"] = max(validate.LABEL_GAP,
+                                     below_ball - validate.LABEL_TOP_INSET)
+
+    layouts = []
+    for l1_name, agents in l1_to_agents.items():
+        tools = {a: agent_to_tools[a] for a in agents if a in agent_to_tools}
+        pairs = []
+        if config["sheets"]["L12A"]["connector"].get("enabled", True):
+            pairs += [(("L1", l1_name), ("Agent", a)) for a in agents]
+        if config["sheets"]["A2T"]["connector"].get("enabled", True):
+            pairs += [(("Agent", a), ("Tool", t)) for a in tools for t in tools[a]]
+        centers, scale = detail.best_group(
+            l1_name, agents, tools,
+            lambda kind, name: detail.circle_parts(styles[kind], name, ball_for(kind, name)),
+            Inches(config["sheets"]["L12A"]["center_distance_inches"]),
+            Inches(config["sheets"]["A2T"]["center_distance_inches"]), padding,
+            DETAIL_AREA, cfg.get("max_scale", 2.5), pairs)
+        layouts.append(_assemble(
+            config, {l1_name: agents}, tools, component_progress, centers,
+            {kind: _scaled_style(style, scale) for kind, style in styles.items()},
+            harvey and harvey._replace(size=int(harvey.size * scale),
+                                       offset=int(harvey.offset * scale)),
+            title=l1_name))
+    return layouts
 
 
 def check_layout(layout):
@@ -697,18 +780,38 @@ def check_layout(layout):
                                     layout.harvey_owners, SLIDE_WIDTH, SLIDE_HEIGHT)
 
 
-def save_slide(config, layout):
-    """Draw the layout onto a slide and save it to config["output_file"].
-    Connectors first, then circles, then Harvey balls, so connectors are behind."""
-    prs = Presentation()
-    prs.slide_width = SLIDE_WIDTH
-    prs.slide_height = SLIDE_HEIGHT
-    slide = prs.slides.add_slide(prs.slide_layouts[6])
-
+def _draw_layout(slide, layout):
+    """Connectors first, then circles, then Harvey balls, so connectors are behind."""
     lines = _draw_all_connectors(slide, layout.connectors)
     shapes = _draw_all_circles(slide, layout.circles)
     _glue_all_connectors(layout.connectors, lines, shapes)
     _draw_all_harvey_balls(slide, layout.harvey_balls)
+
+
+def _set_title(slide, text, font_size):
+    """Fill the slide's title placeholder, shrinking a long title to one line."""
+    title = slide.shapes.title
+    title.left, title.top = DETAIL_MARGIN, TITLE_TOP
+    title.width, title.height = SLIDE_WIDTH - 2 * DETAIL_MARGIN, TITLE_HEIGHT
+    title.text_frame.text = text
+    room = title.width - 2 * validate.LABEL_SIDE_INSET
+    one_line = int(room / (len(text) * validate.CHAR_WIDTH_PER_FONT))
+    title.text_frame.paragraphs[0].font.size = Emu(max(Pt(8), min(Pt(font_size), one_line)))
+
+
+def save_slides(config, layout, details=()):
+    """Draw the overview, then a slide per detail layout, and save the deck to
+    config["output_file"]."""
+    prs = Presentation()
+    prs.slide_width = SLIDE_WIDTH
+    prs.slide_height = SLIDE_HEIGHT
+    _draw_layout(prs.slides.add_slide(prs.slide_layouts[6]), layout)  # 6 = Blank
+
+    title_size = (config.get("detail_slides") or {}).get("title_font_size", 24)
+    for one in details:
+        slide = prs.slides.add_slide(prs.slide_layouts[5])  # 5 = Title Only
+        _set_title(slide, one.title, title_size)
+        _draw_layout(slide, one)
 
     output_path = ROOT_DIR / config["output_file"]
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -717,10 +820,10 @@ def save_slide(config, layout):
 
 
 def build_slide(config, l1_to_agents, agent_to_tools, component_progress):
-    """Lay out and save the slide in one step (no checks).
+    """Lay out and save the overview slide on its own in one step (no checks).
     Returns the output path and the connectors, circles and Harvey balls drawn."""
     layout = layout_slide(config, l1_to_agents, agent_to_tools, component_progress)
-    output_path = save_slide(config, layout)
+    output_path = save_slides(config, layout)
     return output_path, layout.connectors, layout.circles, layout.harvey_balls
 
 
@@ -735,7 +838,7 @@ def _rgb_to_tuple(rgb_color):
 
 
 def render_png(config, all_connectors, all_circles, all_harvey_balls):
-    """Render the slide to a PNG image using Pillow."""
+    """Render the overview slide to a PNG image using Pillow."""
     screenshot_cfg = config.get("screenshot", {})
     if not screenshot_cfg.get("enabled", False):
         return None
@@ -829,7 +932,7 @@ def render_png(config, all_connectors, all_circles, all_harvey_balls):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
-        description="Build a PowerPoint hierarchy slide (and a PNG preview) "
+        description="Build PowerPoint hierarchy slides (and a PNG preview) "
                     "from an Excel workbook.")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG,
                         help="YAML config (default: config/config.yaml in the repo)")
@@ -905,8 +1008,10 @@ def main(argv=None):
             print("error: --strict is set, so nothing was written", file=sys.stderr)
             return 1
 
-    output = save_slide(config, layout)
-    print(f"Saved to {output}")
+    details = layout_detail_slides(config, l1_to_agents, agent_to_tools,
+                                   component_progress)
+    output = save_slides(config, layout, details)
+    print(f"Saved to {output} ({1 + len(details)} slide{'s' if details else ''})")
 
     png_path = render_png(config, layout.connectors, layout.circles, layout.harvey_balls)
     if png_path:
