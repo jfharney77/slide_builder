@@ -8,7 +8,14 @@ auto_spacing:
 slide:
   top_margin_inches: 0.5 # distance from top of slide to first content (0.5 best so far)
 
-# Screenshot: render the slide as a PNG image
+# Detail slides: after the overview, one slide per L1 group with its agents and
+# tools, scaled to fill the slide
+detail_slides:
+  enabled: true # set to false for just the overview
+  max_scale: 2.5 # largest size, as a multiple of the circle and font sizes below
+  title_font_size: 24
+
+# Screenshot: render the overview slide as a PNG image
 screenshot:
   enabled: true
   output_file: "output/hierarchy.png"

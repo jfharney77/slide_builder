@@ -12,6 +12,5 @@ if ! command -v uv &> /dev/null; then
 fi
 
 echo "Running main.py with uv..."
-uv run --directory "$PROJECT_DIR" \
-    --with openpyxl --with python-pptx --with pyyaml \
-    "$PROJECT_DIR/src/main.py"
+# Dependencies come from pyproject.toml
+uv run --directory "$PROJECT_DIR" python src/main.py

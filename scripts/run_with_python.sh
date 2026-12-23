@@ -14,7 +14,7 @@ fi
 source "$VENV_DIR/bin/activate"
 
 echo "Installing dependencies..."
-pip install --quiet openpyxl python-pptx pyyaml
+pip install --quiet -e "$PROJECT_DIR"
 
 echo "Running main.py..."
 python "$PROJECT_DIR/src/main.py"
